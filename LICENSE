@@ -23,7 +23,12 @@ SOFTWARE.
 ---
 
 Third-party attribution:
-The word list and DevTools-protocol injection approach in
-mac/bin/antigravity-zh-patch.js derive from the community project
-kdczyz/antigravity-chinese (https://github.com/kdczyz/antigravity-chinese),
-which is distributed under the MIT License.
+- The word list and DevTools-protocol injection approach in
+  mac/bin/antigravity-zh-patch.js derive from the community project
+  kdczyz/antigravity-chinese (https://github.com/kdczyz/antigravity-chinese),
+  which is distributed under the MIT License.
+- The local quota & conversation database field conventions referenced by the
+  independently implemented desktop telemetry modules draw inspiration from
+  Lumidarin/agy-capsule (https://github.com/Lumidarin/agy-capsule) and
+  wycocoyu/agy-context-dashboard (https://github.com/wycocoyu/agy-context-dashboard),
+  both distributed under the MIT License.

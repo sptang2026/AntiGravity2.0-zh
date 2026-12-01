@@ -55,6 +55,7 @@ export function buildArtifacts() {
 
   const engineTpl = readLF(path.join(RUNTIME_DIR, 'engine.js'));
   const rulesBody = stripExportsForBrowser(readLF(path.join(RUNTIME_DIR, 'rules.js')));
+  const hudBody = stripExportsForBrowser(readLF(path.join(RUNTIME_DIR, 'hud.js')));
   const dictLines = mainEntries.map(([k, v]) => `    [${JSON.stringify(k)}, ${JSON.stringify(v)}],`).join('\n');
 
   function assertSinglePlaceholder(tpl, ph, fileLabel) {
@@ -64,13 +65,14 @@ export function buildArtifacts() {
     }
   }
 
-  for (const ph of ["'__BUILD_FINGERPRINT__'", '/* __DICT_ENTRIES__ */', '/* __RULES_BODY__ */']) {
+  for (const ph of ["'__BUILD_FINGERPRINT__'", '/* __DICT_ENTRIES__ */', '/* __RULES_BODY__ */', '/* __HUD_BODY__ */']) {
     assertSinglePlaceholder(engineTpl, ph, 'src/runtime/engine.js');
   }
 
   const mainPreHash = engineTpl
     .replace('    /* __DICT_ENTRIES__ */', () => dictLines)
-    .replace('  /* __RULES_BODY__ */', () => rulesBody);
+    .replace('  /* __RULES_BODY__ */', () => rulesBody)
+    .replace('  /* __HUD_BODY__ */', () => hudBody);
 
   const mainFingerprint = `ag2-main-${sha256Short(mainPreHash)}`;
   const mainOverlay = mainPreHash.replace("'__BUILD_FINGERPRINT__'", () => JSON.stringify(mainFingerprint));

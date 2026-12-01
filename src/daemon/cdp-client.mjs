@@ -4,9 +4,12 @@
 import { execFileSync, spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import {
+  APP_DESKTOP,
   findAppBundle,
   findMainProcess,
+  findPidsListeningOnPort,
   hasDebugPortFlag,
+  isPidDescendantOf,
   isTrustedIdeAgentPort,
   listProcessListeningPorts,
 } from './apps.mjs';
@@ -16,6 +19,7 @@ import {
   IGNORED_TARGET_TYPES,
   validateCdpWsUrl,
 } from './targets.mjs';
+import { createDesktopTelemetryCollector } from './telemetry.mjs';
 
 const HTTP_TIMEOUT_MS = 1500;
 const WS_CONNECT_TIMEOUT_MS = 2500;
@@ -283,6 +287,81 @@ async function relaunchAppWithDebugPort(appCfg, pid) {
 }
 
 /**
+ * 校验桌面版 UI 页面 URL 的回环端口确实由当前 Antigravity 主进程或其子进程监听，杜绝其他本机服务页面窃取遥测快照
+ */
+export function isTrustedDesktopUiOrigin(rawUrl, desktopMainPid, options = {}) {
+  if (!rawUrl || !desktopMainPid) return false;
+  let u;
+  try {
+    u = new URL(rawUrl);
+  } catch {
+    return false;
+  }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return false;
+  const host = u.hostname.toLowerCase();
+  if (host !== '127.0.0.1' && host !== 'localhost' && host !== '::1' && host !== '[::1]') return false;
+  const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80));
+  if (!Number.isInteger(port) || port <= 0 || port > 65535) return false;
+  const pids = options.listeningPids ?? findPidsListeningOnPort(port);
+  if (!pids.length) return false;
+  return pids.some((pid) => isPidDescendantOf(pid, desktopMainPid, options.processTable ?? null));
+}
+
+/**
+ * 向桌面版主窗口推送一次本机额度与上下文只读快照（绑定受信来源、进程归属与同一文档令牌，不打开任何额外本地端口）
+ */
+export async function pushDesktopTelemetryToTarget(wsUrl, collector, { appMainPid = null, targetUrl = '' } = {}) {
+  if (!wsUrl || !collector) return false;
+  if (appMainPid && !isTrustedDesktopUiOrigin(targetUrl, appMainPid)) return false;
+  let expectedOrigin = '';
+  try {
+    expectedOrigin = new URL(targetUrl).origin;
+  } catch {
+    return false;
+  }
+  const ws = await openWebSocket(wsUrl);
+  const session = new CdpSession(ws);
+  try {
+    const originLit = JSON.stringify(expectedOrigin);
+    const ctxRes = await session.call('Runtime.evaluate', {
+      expression:
+        `(location.origin === ${originLit} && typeof window.__agHudReadPageContext === "function") ` +
+        `? JSON.stringify(window.__agHudReadPageContext()) : ""`,
+      returnByValue: true,
+    });
+    const raw = ctxRes?.result?.value;
+    if (typeof raw !== 'string' || !raw) return false;
+    let pageCtx;
+    try {
+      pageCtx = JSON.parse(raw);
+    } catch {
+      return false;
+    }
+    if (
+      !pageCtx?.hasComposer ||
+      pageCtx.hudEnabled === false ||
+      typeof pageCtx.docToken !== 'string' ||
+      !pageCtx.docToken
+    ) {
+      return false;
+    }
+    const snapshot = await collector.collect({
+      conversationId: pageCtx.conversationId ?? null,
+      activeModelName: pageCtx.activeModelName ?? '',
+    });
+    await session.call('Runtime.evaluate', {
+      expression:
+        `(location.origin === ${originLit} && typeof window.__agHudUpdate === "function") ` +
+        `&& window.__agHudUpdate(${JSON.stringify(snapshot)}, ${JSON.stringify(pageCtx.docToken)})`,
+      awaitPromise: false,
+    });
+    return true;
+  } finally {
+    session.close();
+  }
+}
+
+/**
  * 单次扫描并注入指定 App 的全部合格目标（绝不重启 App）
  */
 export async function injectAppOnce(appCfg, bundle, customProvider) {
@@ -294,6 +373,7 @@ export async function injectAppOnce(appCfg, bundle, customProvider) {
 
   const custom = customProvider();
   const targets = await listCdpTargets(cdpInfo.port);
+  const collector = appCfg.id === APP_DESKTOP.id ? createDesktopTelemetryCollector() : null;
   let count = 0;
 
   for (const target of targets) {
@@ -305,7 +385,15 @@ export async function injectAppOnce(appCfg, bundle, customProvider) {
         customHash: custom.hash,
         appMainPid: proc.pid,
       });
-      if (res.ok) count += 1;
+      if (res.ok) {
+        count += 1;
+        if (collector && cls.kind === 'main') {
+          await pushDesktopTelemetryToTarget(target.webSocketDebuggerUrl, collector, {
+            appMainPid: proc.pid,
+            targetUrl: target.url || '',
+          }).catch(() => {});
+        }
+      }
     } catch {}
   }
 
@@ -324,6 +412,9 @@ export class AppWatcher {
     this.lastRelaunch = 0;
     this.inFlight = new Set();
     this.injectedFingerprints = new Map();
+    this.mainTargets = new Map();
+    this.telemetry = appCfg.id === APP_DESKTOP.id ? createDesktopTelemetryCollector() : null;
+    this.telemetrySyncing = false;
     this.activePort = null;
     this.activePid = null;
     this.browserWs = null;
@@ -343,12 +434,43 @@ export class AppWatcher {
     this.browserWs = null;
     this.activePort = null;
     this.injectedFingerprints.clear();
+    this.mainTargets.clear();
+  }
+
+  async syncDesktopTelemetry() {
+    if (!this.telemetry || this.telemetrySyncing || this.mainTargets.size === 0 || this.stopped) return;
+    this.telemetrySyncing = true;
+    try {
+      for (const [targetId, entry] of Array.from(this.mainTargets.entries())) {
+        if (this.stopped) break;
+        try {
+          await pushDesktopTelemetryToTarget(entry.wsUrl, this.telemetry, {
+            appMainPid: this.activePid,
+            targetUrl: entry.url,
+          });
+        } catch {
+          if (!this.injectedFingerprints.has(targetId)) {
+            this.mainTargets.delete(targetId);
+          }
+        }
+      }
+    } finally {
+      this.telemetrySyncing = false;
+    }
   }
 
   async handleTarget(target) {
     if (!target || !target.id) return;
     const cls = classifyTarget(target, this.appCfg);
-    if (!cls) return;
+    if (!cls) {
+      // 目标导航离开白名单后，立即撤回已登记状态与推送资格，防止快照外泄
+      this.injectedFingerprints.delete(target.id);
+      this.mainTargets.delete(target.id);
+      return;
+    }
+    if (cls.kind !== 'main') {
+      this.mainTargets.delete(target.id);
+    }
 
     const custom = this.customProvider();
     const expectedFp =
@@ -356,7 +478,22 @@ export class AppWatcher {
         ? this.bundle.swarmFingerprint
         : computeEffectiveFingerprint(this.bundle.mainFingerprint, custom.hash);
 
-    if (this.injectedFingerprints.get(target.id) === expectedFp) return;
+    if (this.injectedFingerprints.get(target.id) === expectedFp) {
+      if (this.telemetry && cls.kind === 'main') {
+        const wsUrl = validateCdpWsUrl(
+          target.webSocketDebuggerUrl || `ws://127.0.0.1:${this.activePort}/devtools/page/${target.id}`,
+          this.activePort,
+          '/devtools/page/'
+        );
+        if (wsUrl && isTrustedDesktopUiOrigin(target.url || '', this.activePid)) {
+          this.mainTargets.set(target.id, { wsUrl, url: target.url || '' });
+          this.syncDesktopTelemetry().catch(() => {});
+        } else {
+          this.mainTargets.delete(target.id);
+        }
+      }
+      return;
+    }
     if (this.inFlight.has(target.id)) return;
     this.inFlight.add(target.id);
 
@@ -378,6 +515,14 @@ export class AppWatcher {
           });
           if (res.ok) {
             this.injectedFingerprints.set(target.id, expectedFp);
+            if (this.telemetry && cls.kind === 'main') {
+              if (isTrustedDesktopUiOrigin(target.url || '', this.activePid)) {
+                this.mainTargets.set(target.id, { wsUrl, url: target.url || '' });
+                this.syncDesktopTelemetry().catch(() => {});
+              } else {
+                this.mainTargets.delete(target.id);
+              }
+            }
             return;
           }
           if (res.skipped) return;
@@ -394,9 +539,15 @@ export class AppWatcher {
     const targets = await listCdpTargets(this.activePort);
     const liveIds = new Set(targets.map((t) => t.id));
     for (const id of this.injectedFingerprints.keys()) {
-      if (!liveIds.has(id)) this.injectedFingerprints.delete(id);
+      if (!liveIds.has(id)) {
+        this.injectedFingerprints.delete(id);
+        this.mainTargets.delete(id);
+      }
     }
     await Promise.all(targets.map((t) => this.handleTarget(t)));
+    if (this.telemetry) {
+      await this.syncDesktopTelemetry();
+    }
   }
 
   async attachBrowser(pid, cdpInfo) {
@@ -416,7 +567,10 @@ export class AppWatcher {
       }
       if (msg.method === 'Target.targetDestroyed') {
         const id = msg.params?.targetId;
-        if (id) this.injectedFingerprints.delete(id);
+        if (id) {
+          this.injectedFingerprints.delete(id);
+          this.mainTargets.delete(id);
+        }
         return;
       }
       if (msg.method === 'Target.targetCreated' || msg.method === 'Target.targetInfoChanged') {

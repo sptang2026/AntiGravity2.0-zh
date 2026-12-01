@@ -168,6 +168,8 @@
 
   /* __RULES_BODY__ */
 
+  /* __HUD_BODY__ */
+
   // 外部自定义词表（优先级最高）：[[enLower, target], ...]，target === '' 表示保留英文
   const customMap = new Map();
   if (Array.isArray(window.__agZhCustom)) {
@@ -198,6 +200,8 @@
     lang: 'agZhLang',
     pos: 'agZhTogglePos',
     keepEnLabels: 'agZhKeepEnLabels',
+    hudVisible: 'agZhHudVisible',
+    docked: 'agZhToggleDocked',
   };
 
   function loadPref(key) {
@@ -223,6 +227,10 @@
 
   let currentLang = loadPref(STORAGE_KEYS.lang) === 'en' ? 'en' : 'zh';
   let keepEnglishLabels = loadPref(STORAGE_KEYS.keepEnLabels) === '1';
+  let hudVisible = loadPref(STORAGE_KEYS.hudVisible) !== '0';
+  let toggleDocked = loadPref(STORAGE_KEYS.docked) === '1';
+  let isCurrentlyDockedInDom = false;
+  let dockAnimTimer = null;
   let originalDocLang = document.documentElement?.getAttribute('lang') ?? '';
 
   function writeTextNode(node, nextVal, isFragment = false) {
@@ -303,13 +311,14 @@
   function restoreTree(root) {
     if (!root) return;
     if (root.nodeType === Node.ELEMENT_NODE) {
+      if (root.closest?.('[data-ag-zh-ui="1"]')) return;
       restoreNode(root);
       if (root.shadowRoot) restoreTree(root.shadowRoot);
     }
     const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT | NodeFilter.SHOW_ELEMENT);
     for (let node = walker.nextNode(); node; node = walker.nextNode()) {
       restoreNode(node);
-      if (node.nodeType === Node.ELEMENT_NODE && node.shadowRoot) {
+      if (node.nodeType === Node.ELEMENT_NODE && node.shadowRoot && !node.closest?.('[data-ag-zh-ui="1"]')) {
         restoreTree(node.shadowRoot);
       }
     }
@@ -684,6 +693,7 @@
       if (node.nodeType === Node.TEXT_NODE) {
         translateTextNode(node);
       } else if (node.nodeType === Node.ELEMENT_NODE) {
+        if (node.closest?.('[data-ag-zh-ui="1"]')) continue;
         translateElement(node);
         translateFragmentChildren(node);
         if (node.shadowRoot) translateTree(node.shadowRoot);
@@ -721,6 +731,7 @@
     const normalized = nextLang === 'en' ? 'en' : 'zh';
     currentLang = normalized;
     if (persist) savePref(STORAGE_KEYS.lang, normalized);
+    desktopHud?.setLang(currentLang);
     applyLanguageState();
   }
 
@@ -734,8 +745,116 @@
     broadcastLangState();
   }
 
+  function restoreFloatingPosition(btn) {
+    if (!btn) return;
+    try {
+      const savedPos = JSON.parse(loadPref(STORAGE_KEYS.pos) || 'null');
+      if (savedPos && Number.isFinite(savedPos.left) && Number.isFinite(savedPos.top)) {
+        const clamped = clampPosition(savedPos.left, savedPos.top);
+        btn.style.left = `${clamped.left}px`;
+        btn.style.top = `${clamped.top}px`;
+        btn.style.right = 'auto';
+        btn.style.bottom = 'auto';
+        return;
+      }
+    } catch {}
+    btn.style.left = 'auto';
+    btn.style.top = 'auto';
+    btn.style.right = '18px';
+    btn.style.bottom = '16px';
+  }
+
+  function applyToggleDockLayout(dockInDom, hudHostEl, animate = false, restoreFloatingPos = true) {
+    if (!toggleBtn) return;
+    if (dockAnimTimer) {
+      clearTimeout(dockAnimTimer);
+      dockAnimTimer = null;
+    }
+    if (dockInDom && hudHostEl && hudHostEl.parentElement) {
+      const parent = hudHostEl.parentElement;
+      if (toggleBtn.parentElement !== parent || toggleBtn.nextElementSibling !== hudHostEl) {
+        parent.insertBefore(toggleBtn, hudHostEl);
+      }
+      toggleBtn.style.position = 'relative';
+      toggleBtn.style.left = 'auto';
+      toggleBtn.style.top = 'auto';
+      toggleBtn.style.right = 'auto';
+      toggleBtn.style.bottom = 'auto';
+      toggleBtn.style.height = '27px';
+      toggleBtn.style.marginRight = '6px';
+      toggleBtn.style.flexShrink = '0';
+      toggleBtn.style.zIndex = '2';
+      if (toggleThumb) toggleThumb.style.height = '20px';
+      if (zhSegEl) zhSegEl.style.height = '20px';
+      if (enSegEl) enSegEl.style.height = '20px';
+      isCurrentlyDockedInDom = true;
+      if (animate && typeof setTimeout === 'function') {
+        toggleBtn.style.transform = 'scale(0.90)';
+        dockAnimTimer = setTimeout(() => {
+          if (toggleBtn) toggleBtn.style.transform = 'scale(1.045)';
+          dockAnimTimer = setTimeout(() => {
+            if (toggleBtn) toggleBtn.style.transform = 'scale(1)';
+            dockAnimTimer = null;
+          }, 130);
+        }, 20);
+      } else {
+        toggleBtn.style.transform = 'scale(1)';
+      }
+      return;
+    }
+
+    if (document.body && toggleBtn.parentElement !== document.body) {
+      document.body.appendChild(toggleBtn);
+    }
+    toggleBtn.style.position = 'fixed';
+    toggleBtn.style.height = '30px';
+    toggleBtn.style.marginRight = '0';
+    toggleBtn.style.flexShrink = '';
+    toggleBtn.style.zIndex = '2147483640';
+    if (toggleThumb) toggleThumb.style.height = '23px';
+    if (zhSegEl) zhSegEl.style.height = '23px';
+    if (enSegEl) enSegEl.style.height = '23px';
+    if (isCurrentlyDockedInDom && restoreFloatingPos) {
+      restoreFloatingPosition(toggleBtn);
+    }
+    isCurrentlyDockedInDom = false;
+  }
+
+  function syncToggleDockState(animate = false) {
+    if (!toggleBtn) return;
+    const hudHost = hudVisible ? desktopHud?.getHostElement?.() || null : null;
+    if (toggleDocked && hudHost && hudHost.parentElement) {
+      applyToggleDockLayout(true, hudHost, animate);
+    } else if (isCurrentlyDockedInDom || !toggleBtn.isConnected) {
+      applyToggleDockLayout(false, null, false);
+    }
+  }
+
+  function setHudVisible(enabled, persist = true) {
+    hudVisible = Boolean(enabled);
+    if (persist) savePref(STORAGE_KEYS.hudVisible, hudVisible ? '1' : '0');
+    desktopHud?.setEnabled(hudVisible);
+    syncToggleDockState(false);
+    updateToggleVisual();
+  }
+
+  function setToggleDocked(next, persist = true, animate = true) {
+    toggleDocked = Boolean(next);
+    if (persist) savePref(STORAGE_KEYS.docked, toggleDocked ? '1' : '0');
+    syncToggleDockState(animate);
+    updateToggleVisual();
+  }
+
   window.__agZhSetLang = setLang;
-  window.__agZhGetState = () => ({ lang: currentLang, keepEnglishLabels, fingerprint: FINGERPRINT });
+  window.__agZhSetDocked = (next) => setToggleDocked(next, true, true);
+  window.__agZhGetState = () => ({
+    lang: currentLang,
+    keepEnglishLabels,
+    hudVisible,
+    toggleDocked,
+    isCurrentlyDockedInDom,
+    fingerprint: FINGERPRINT,
+  });
 
   // ========== 6. 右下角可拖拽中英切换控件（真·水滴高透 Liquid Glass 扁胶囊 + SVG 边缘折射滤镜） ==========
   let toggleBtn = null;
@@ -745,7 +864,10 @@
   let menuEl = null;
   let switchTrackEl = null;
   let switchKnobEl = null;
+  let hudSwitchTrackEl = null;
+  let hudSwitchKnobEl = null;
   let glassFilterSvg = null;
+  let desktopHud = null;
   let removeUiListeners = [];
 
   function shouldMountToggleUI() {
@@ -950,6 +1072,11 @@
         switchTrackEl.style.background = keepEnglishLabels ? theme.switchOn : theme.switchOff;
         switchKnobEl.style.transform = keepEnglishLabels ? 'translateX(12px)' : 'translateX(0px)';
       }
+
+      if (hudSwitchTrackEl && hudSwitchKnobEl) {
+        hudSwitchTrackEl.style.background = hudVisible ? theme.switchOn : theme.switchOff;
+        hudSwitchKnobEl.style.transform = hudVisible ? 'translateX(12px)' : 'translateX(0px)';
+      }
     }
   }
 
@@ -967,8 +1094,8 @@
     updateToggleVisual();
     const rect = toggleBtn.getBoundingClientRect();
     menuEl.style.display = 'block';
-    const menuW = 212;
-    const menuH = 92;
+    const menuW = 228;
+    const menuH = 128;
     let left = rect.right - menuW;
     let top = rect.top - menuH - 10;
     if (left < 8) left = 8;
@@ -1106,7 +1233,7 @@
     Object.assign(menu.style, {
       position: 'fixed',
       display: 'none',
-      width: '212px',
+      width: '228px',
       padding: '5px',
       borderRadius: '14px',
       border: '1px solid rgba(134, 142, 154, 0.32)',
@@ -1231,20 +1358,150 @@
       setKeepEnglishLabels(!keepEnglishLabels);
     });
 
+    // 原生 iOS Switch 开关行（「显示额度与上下文胶囊」）
+    const hudRow = document.createElement('button');
+    hudRow.type = 'button';
+    hudRow.setAttribute('data-ag-zh-ui', '1');
+    hudRow.setAttribute('data-ag-menu-row', '1');
+    Object.assign(hudRow.style, {
+      width: '100%',
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: '8px',
+      padding: '7px 10px',
+      border: 'none',
+      borderRadius: '9px',
+      background: 'transparent',
+      cursor: 'pointer',
+      fontSize: '12.5px',
+      fontWeight: '450',
+      userSelect: 'none',
+      transition: 'background 0.14s ease',
+    });
+    const hudText = document.createElement('span');
+    hudText.textContent = '显示额度与上下文胶囊';
+
+    const hudSwitchTrack = document.createElement('span');
+    hudSwitchTrack.setAttribute('data-ag-zh-ui', '1');
+    Object.assign(hudSwitchTrack.style, {
+      width: '28px',
+      height: '16px',
+      borderRadius: '9999px',
+      padding: '2px',
+      boxSizing: 'border-box',
+      display: 'inline-flex',
+      alignItems: 'center',
+      flexShrink: '0',
+      transition: 'background 0.24s cubic-bezier(0.32, 0.72, 0, 1)',
+    });
+    const hudSwitchKnob = document.createElement('span');
+    hudSwitchKnob.setAttribute('data-ag-zh-ui', '1');
+    Object.assign(hudSwitchKnob.style, {
+      width: '12px',
+      height: '12px',
+      borderRadius: '9999px',
+      background: '#FFFFFF',
+      boxShadow: '0 1px 2.5px rgba(0, 0, 0, 0.22)',
+      transition: 'transform 0.28s cubic-bezier(0.32, 0.72, 0, 1)',
+    });
+    hudSwitchTrack.appendChild(hudSwitchKnob);
+    hudRow.appendChild(hudText);
+    hudRow.appendChild(hudSwitchTrack);
+    hudRow.addEventListener('mouseenter', () => {
+      hudRow.style.background = menu.__agHoverBg || 'rgba(15, 23, 42, 0.055)';
+    });
+    hudRow.addEventListener('mouseleave', () => {
+      hudRow.style.background = 'transparent';
+    });
+    hudRow.addEventListener('click', () => {
+      setHudVisible(!hudVisible);
+    });
+
     menu.appendChild(toggleRow);
     menu.appendChild(divider);
     menu.appendChild(optRow);
+    menu.appendChild(hudRow);
 
-    // 拖拽与单击逻辑
+    // 拖拽、磁吸停靠与单击逻辑（window 级指针追踪 + 纯 GPU translate3d 零回流拖曳 + 脱扣后防回吸）
+    const BTN_REST_TRANSITION =
+      'transform 0.24s cubic-bezier(0.32, 0.72, 0, 1), box-shadow 0.22s ease, border-color 0.22s ease, opacity 0.2s ease, background 0.25s ease';
+    const BREAKAWAY_DIST = 12;
+    const SNAP_PROXIMITY_X = 38;
+    const SNAP_PROXIMITY_Y = 30;
     let dragging = false;
     let moved = false;
+    let startedDocked = false;
+    let snapCandidate = false;
+    let suppressSnapUntilExit = false;
+    let activePointerId = null;
+    let cachedHudRect = null;
+    let cachedDarkTheme = false;
     let startX = 0;
     let startY = 0;
     let originLeft = 0;
     let originTop = 0;
+    let dragLeft = 0;
+    let dragTop = 0;
     let clickTimer = null;
+    let restoreTransitionTimer = null;
+
+    function readHudAnchorRect() {
+      if (!hudVisible) return null;
+      const hudHost = desktopHud?.getHostElement?.();
+      if (!hudHost || !hudHost.isConnected) return null;
+      const hudRect = hudHost.getBoundingClientRect?.();
+      if (!hudRect || hudRect.width <= 0 || hudRect.height <= 0) return null;
+      return {
+        left: hudRect.left,
+        top: hudRect.top,
+        right: hudRect.right,
+        bottom: hudRect.bottom,
+        width: hudRect.width,
+        height: hudRect.height,
+      };
+    }
+
+    function computeSnapZone(rawLeft, rawTop, hudRect) {
+      if (!hudRect) return null;
+      const slotLeft = hudRect.left - 77;
+      const slotTop = hudRect.top;
+      const nearSlot =
+        Math.abs(rawLeft - slotLeft) <= SNAP_PROXIMITY_X &&
+        Math.abs(rawTop - slotTop) <= SNAP_PROXIMITY_Y;
+      const nearHudBody =
+        rawLeft + 71 >= hudRect.left - 24 &&
+        rawLeft <= hudRect.right + 12 &&
+        rawTop + 30 >= hudRect.top - 22 &&
+        rawTop <= hudRect.bottom + 22;
+      if (!nearSlot && !nearHudBody) return null;
+      return { slotLeft, slotTop };
+    }
+
+    function detachWindowDragListeners() {
+      window.removeEventListener('pointermove', onPointerMove);
+      window.removeEventListener('pointerup', onPointerUp);
+      window.removeEventListener('pointercancel', onPointerCancel);
+    }
+
+    function scheduleRestoreTransition() {
+      if (restoreTransitionTimer) clearTimeout(restoreTransitionTimer);
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          if (!dragging && toggleBtn) toggleBtn.style.transition = BTN_REST_TRANSITION;
+        });
+      } else if (typeof setTimeout === 'function') {
+        restoreTransitionTimer = setTimeout(() => {
+          restoreTransitionTimer = null;
+          if (!dragging && toggleBtn) toggleBtn.style.transition = BTN_REST_TRANSITION;
+        }, 0);
+      } else if (toggleBtn) {
+        toggleBtn.style.transition = BTN_REST_TRANSITION;
+      }
+    }
 
     const onMouseEnter = () => {
+      if (dragging) return;
       btn.style.opacity = '1';
       btn.style.transform = 'scale(1.02)';
       if (btn.__agHoverShadow) btn.style.boxShadow = btn.__agHoverShadow;
@@ -1260,43 +1517,168 @@
     };
     const onPointerDown = (e) => {
       if (e.button !== 0) return;
+      if (dockAnimTimer) {
+        clearTimeout(dockAnimTimer);
+        dockAnimTimer = null;
+      }
+      if (restoreTransitionTimer) {
+        clearTimeout(restoreTransitionTimer);
+        restoreTransitionTimer = null;
+      }
       dragging = true;
       moved = false;
+      startedDocked = isCurrentlyDockedInDom;
+      snapCandidate = false;
+      suppressSnapUntilExit = startedDocked;
+      activePointerId = e.pointerId;
+      cachedHudRect = readHudAnchorRect();
+      cachedDarkTheme = detectDarkTheme();
+      btn.style.willChange = 'transform';
       btn.style.transform = 'scale(0.97)';
       const rect = btn.getBoundingClientRect();
       startX = e.clientX;
       startY = e.clientY;
       originLeft = rect.left;
       originTop = rect.top;
-      btn.setPointerCapture?.(e.pointerId);
+      dragLeft = originLeft;
+      dragTop = originTop;
+      try {
+        btn.setPointerCapture?.(e.pointerId);
+      } catch {}
+      window.addEventListener('pointermove', onPointerMove);
+      window.addEventListener('pointerup', onPointerUp);
+      window.addEventListener('pointercancel', onPointerCancel);
     };
     const onPointerMove = (e) => {
       if (!dragging) return;
+      if (activePointerId !== null && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
       const dx = e.clientX - startX;
       const dy = e.clientY - startY;
-      if (!moved && Math.hypot(dx, dy) > 4) {
+      const dist = Math.hypot(dx, dy);
+
+      if (startedDocked && isCurrentlyDockedInDom) {
+        if (dist > 4) {
+          closeMenu();
+          btn.style.transition = 'none';
+        }
+        if (dist <= BREAKAWAY_DIST) {
+          // 磁吸未脱扣前的零延迟轻柔弹性反馈
+          btn.style.transform = `translate3d(${(dx * 0.28).toFixed(1)}px, ${(dy * 0.28).toFixed(1)}px, 0) scale(0.98)`;
+          if (dist > 6) moved = true;
+          return;
+        }
+        // 超过拉离阈值：瞬时丝滑脱扣，切回 1:1 GPU 跟随（离开吸附区前不再回吸）
+        moved = true;
+        toggleDocked = false;
+        savePref(STORAGE_KEYS.docked, '0');
+        applyToggleDockLayout(false, null, false, false);
+        try {
+          if (e.pointerId !== undefined) btn.setPointerCapture?.(e.pointerId);
+        } catch {}
+        btn.style.transition = 'none';
+        btn.style.willChange = 'transform';
+        btn.style.left = `${originLeft}px`;
+        btn.style.top = `${originTop}px`;
+        btn.style.right = 'auto';
+        btn.style.bottom = 'auto';
+        const detached = clampPosition(originLeft + dx, originTop + dy, 71, 30);
+        dragLeft = detached.left;
+        dragTop = detached.top;
+        btn.style.transform = `translate3d(${(dragLeft - originLeft).toFixed(1)}px, ${(dragTop - originTop).toFixed(1)}px, 0) scale(1.02)`;
+        // 脱扣后底栏右侧布局可能微调，刷新一次吸附锚点
+        cachedHudRect = readHudAnchorRect();
+        return;
+      }
+
+      if (!moved && dist > 4) {
         moved = true;
         closeMenu();
-      }
-      if (moved) {
-        const rect = btn.getBoundingClientRect();
-        const clamped = clampPosition(originLeft + dx, originTop + dy, rect.width || 69, rect.height || 28);
-        btn.style.left = `${clamped.left}px`;
-        btn.style.top = `${clamped.top}px`;
+        btn.style.transition = 'none';
+        btn.style.left = `${originLeft}px`;
+        btn.style.top = `${originTop}px`;
         btn.style.right = 'auto';
         btn.style.bottom = 'auto';
       }
-    };
-    const onPointerUp = (e) => {
-      if (!dragging) return;
-      dragging = false;
-      btn.style.transform = 'scale(1)';
-      btn.releasePointerCapture?.(e.pointerId);
       if (moved) {
-        const rect = btn.getBoundingClientRect();
-        savePref(STORAGE_KEYS.pos, JSON.stringify({ left: Math.round(rect.left), top: Math.round(rect.top) }));
+        const clamped = clampPosition(originLeft + dx, originTop + dy, 71, 30);
+        const snap = computeSnapZone(clamped.left, clamped.top, cachedHudRect);
+        if (suppressSnapUntilExit) {
+          if (!snap) suppressSnapUntilExit = false;
+          snapCandidate = false;
+          desktopHud?.setSnapPreview?.(false);
+          dragLeft = clamped.left;
+          dragTop = clamped.top;
+          if (btn.__agHoverBorder) btn.style.borderColor = btn.__agHoverBorder;
+          btn.style.transform = `translate3d(${(dragLeft - originLeft).toFixed(1)}px, ${(dragTop - originTop).toFixed(1)}px, 0) scale(1.02)`;
+        } else if (snap) {
+          snapCandidate = true;
+          desktopHud?.setSnapPreview?.(true);
+          // 柔和磁吸牵引（向停靠槽位偏移 32%）
+          const pulled = clampPosition(
+            clamped.left + (snap.slotLeft - clamped.left) * 0.32,
+            clamped.top + (snap.slotTop - clamped.top) * 0.32,
+            71,
+            30
+          );
+          dragLeft = pulled.left;
+          dragTop = pulled.top;
+          btn.style.borderColor = cachedDarkTheme ? '#64D2FF' : '#0A7AFF';
+          btn.style.transform = `translate3d(${(dragLeft - originLeft).toFixed(1)}px, ${(dragTop - originTop).toFixed(1)}px, 0) scale(0.98)`;
+        } else {
+          snapCandidate = false;
+          desktopHud?.setSnapPreview?.(false);
+          dragLeft = clamped.left;
+          dragTop = clamped.top;
+          if (btn.__agHoverBorder) btn.style.borderColor = btn.__agHoverBorder;
+          btn.style.transform = `translate3d(${(dragLeft - originLeft).toFixed(1)}px, ${(dragTop - originTop).toFixed(1)}px, 0) scale(1)`;
+        }
       }
     };
+    const finishDrag = (e, cancelled = false) => {
+      if (!dragging) return;
+      if (activePointerId !== null && e?.pointerId !== undefined && e.pointerId !== activePointerId) return;
+      dragging = false;
+      activePointerId = null;
+      cachedHudRect = null;
+      suppressSnapUntilExit = false;
+      detachWindowDragListeners();
+      desktopHud?.setSnapPreview?.(false);
+      btn.style.willChange = '';
+      if (btn.__agRestBorder) btn.style.borderColor = btn.__agRestBorder;
+      try {
+        if (e?.pointerId !== undefined) btn.releasePointerCapture?.(e.pointerId);
+      } catch {}
+      if (startedDocked && isCurrentlyDockedInDom) {
+        // 未拉脱，优雅弹回停靠原位
+        btn.style.transition = BTN_REST_TRANSITION;
+        btn.style.transform = 'scale(1)';
+        return;
+      }
+      if (!cancelled && moved && snapCandidate) {
+        snapCandidate = false;
+        btn.style.transition = BTN_REST_TRANSITION;
+        setToggleDocked(true, true, true);
+        return;
+      }
+      snapCandidate = false;
+      if (moved) {
+        const finalLeft = Math.round(dragLeft);
+        const finalTop = Math.round(dragTop);
+        btn.style.transition = 'none';
+        btn.style.left = `${finalLeft}px`;
+        btn.style.top = `${finalTop}px`;
+        btn.style.right = 'auto';
+        btn.style.bottom = 'auto';
+        btn.style.transform = 'scale(1)';
+        savePref(STORAGE_KEYS.pos, JSON.stringify({ left: finalLeft, top: finalTop }));
+        scheduleRestoreTransition();
+      } else {
+        btn.style.transition = BTN_REST_TRANSITION;
+        btn.style.transform = 'scale(1)';
+      }
+    };
+    const onPointerUp = (e) => finishDrag(e, false);
+    const onPointerCancel = (e) => finishDrag(e, true);
     const onClick = () => {
       if (moved) {
         moved = false;
@@ -1326,9 +1708,9 @@
       }
     };
     const onResize = () => {
-      if (btn.style.left && btn.style.left !== 'auto') {
+      if (!isCurrentlyDockedInDom && btn.style.left && btn.style.left !== 'auto') {
         const rect = btn.getBoundingClientRect();
-        const clamped = clampPosition(rect.left, rect.top, rect.width || 69, rect.height || 28);
+        const clamped = clampPosition(rect.left, rect.top, rect.width || 71, rect.height || 30);
         btn.style.left = `${clamped.left}px`;
         btn.style.top = `${clamped.top}px`;
       }
@@ -1337,8 +1719,6 @@
     btn.addEventListener('mouseenter', onMouseEnter);
     btn.addEventListener('mouseleave', onMouseLeave);
     btn.addEventListener('pointerdown', onPointerDown);
-    btn.addEventListener('pointermove', onPointerMove);
-    btn.addEventListener('pointerup', onPointerUp);
     btn.addEventListener('click', onClick);
     btn.addEventListener('contextmenu', onContextMenu);
     document.addEventListener('pointerdown', onDocPointerDown, true);
@@ -1347,11 +1727,12 @@
     removeUiListeners = [
       () => {
         if (clickTimer) clearTimeout(clickTimer);
+        if (dockAnimTimer) clearTimeout(dockAnimTimer);
+        if (restoreTransitionTimer) clearTimeout(restoreTransitionTimer);
+        detachWindowDragListeners();
         btn.removeEventListener('mouseenter', onMouseEnter);
         btn.removeEventListener('mouseleave', onMouseLeave);
         btn.removeEventListener('pointerdown', onPointerDown);
-        btn.removeEventListener('pointermove', onPointerMove);
-        btn.removeEventListener('pointerup', onPointerUp);
         btn.removeEventListener('click', onClick);
         btn.removeEventListener('contextmenu', onContextMenu);
         document.removeEventListener('pointerdown', onDocPointerDown, true);
@@ -1368,6 +1749,8 @@
     menuEl = menu;
     switchTrackEl = switchTrack;
     switchKnobEl = switchKnob;
+    hudSwitchTrackEl = hudSwitchTrack;
+    hudSwitchKnobEl = hudSwitchKnob;
     updateToggleVisual();
   }
 
@@ -1411,6 +1794,12 @@
     } else if (e.key === STORAGE_KEYS.keepEnLabels) {
       const next = e.newValue === '1';
       if (next !== keepEnglishLabels) setKeepEnglishLabels(next, false);
+    } else if (e.key === STORAGE_KEYS.hudVisible) {
+      const next = e.newValue !== '0';
+      if (next !== hudVisible) setHudVisible(next, false);
+    } else if (e.key === STORAGE_KEYS.docked) {
+      const next = e.newValue === '1';
+      if (next !== toggleDocked) setToggleDocked(next, false, false);
     }
   }
 
@@ -1427,6 +1816,22 @@
 
   function start() {
     mountToggleUI();
+    if (typeof createDesktopHudController === 'function') {
+      desktopHud = createDesktopHudController({
+        detectDarkTheme,
+        getLang: () => currentLang,
+        isEnabled: hudVisible,
+        onAnchorChange: () => syncToggleDockState(false),
+        onMaintenanceTick: () => {
+          if (toggleBtn && !toggleBtn.isConnected) syncToggleDockState(false);
+        },
+      });
+      window.__agHudUpdate = (snap, token) => desktopHud?.update(snap, token);
+      window.__agHudReadPageContext = () => desktopHud?.readPageContext() || { conversationId: null, activeModelName: '', hasComposer: false };
+      window.__agHudSetEnabled = (next) => setHudVisible(next);
+      desktopHud.start();
+      syncToggleDockState(false);
+    }
     applyLanguageState();
 
     observer = new MutationObserver((mutations) => {
@@ -1472,10 +1877,17 @@
     }
     removeUiListeners = [];
     try {
+      desktopHud?.cleanup();
       toggleBtn?.remove();
       menuEl?.remove();
       glassFilterSvg?.remove();
     } catch {}
+    desktopHud = null;
+    isCurrentlyDockedInDom = false;
+    delete window.__agHudUpdate;
+    delete window.__agHudReadPageContext;
+    delete window.__agHudSetEnabled;
+    delete window.__agZhSetDocked;
     toggleBtn = null;
     toggleThumb = null;
     zhSegEl = null;
@@ -1483,6 +1895,8 @@
     menuEl = null;
     switchTrackEl = null;
     switchKnobEl = null;
+    hudSwitchTrackEl = null;
+    hudSwitchKnobEl = null;
     glassFilterSvg = null;
   };
 

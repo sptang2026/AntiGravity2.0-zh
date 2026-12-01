@@ -72,6 +72,9 @@ if (( ${NODE_MAJOR:-0} < 22 )); then
   die "Node.js 版本过低（$("$NODE_BIN" -v)），需要 22 或更高。"
 fi
 say "✅ Node.js $("$NODE_BIN" -v)"
+if ! "$NODE_BIN" -e 'require("node:sqlite")' >/dev/null 2>&1; then
+  say "⚠️  当前 Node.js 尚未默认启用内置 SQLite（需 Node.js 22.13+）；汉化与谷歌额度仍可正常使用，桌面版上下文占比统计将自动降级跳过。"
+fi
 
 # 4) 确保前端构建产物存在
 if [[ ! -f "$GENERATED_OVERLAY" && -f "$REPO_ROOT/tools/build.mjs" ]]; then
@@ -138,7 +141,7 @@ say ""
 say "使用提示："
 say "   · 继续用原来的图标打开 Antigravity / Antigravity IDE 即可；"
 say "   · 冷启动时 App 会在 3~10 秒内自动闪退并重开一次，属正常现象（macOS 不可能三角下，为同时保住原厂签名与原图标，由守护进程自动重开注入中文）；"
-say "   · 窗口右下角提供可拖拽的「中 / EN」悬浮球：单击秒切中英文，右键或双击可勾选「选项名保留英文」；"
+say "   · 窗口右下角提供可拖拽的「中 / EN」悬浮球：单击秒切中英文，右键或双击可勾选「选项名保留英文」与「显示额度与上下文胶囊」；"
 say "   · 如需自定义译文或强制保留英文词，复制 custom-translations.example.txt 为 custom-translations.txt 并执行 chmod 600。"
 say ""
 say "──────────── 常用命令（在本目录下执行）────────────"
